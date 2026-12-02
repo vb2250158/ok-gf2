@@ -4,6 +4,7 @@ import time
 from ok import BaseTask, Box, Logger, find_boxes_by_name
 
 from src.core.base_mixin.runtime_mixin import RuntimeMixin
+from src.core.exceptions import SessionStopException
 from src.data.FeatureList import FeatureList as fL
 from src.image.frame_processs import isolate_by_hsv_ranges
 from src.image.hsv_config import HSVRange as hR
@@ -112,7 +113,8 @@ class BaseGfTask(RuntimeMixin, BaseTask):
                 self.sleep(3)
                 self.next_frame()
                 continue
-            if skip := self.find_boxes(boxes, match=["跳过"]):
+            # 跳过图标可能被 OCR 合并为“日/口”；仍要求整段文字为按钮，避免匹配对话正文。
+            if skip := self.find_boxes(boxes, match=re.compile(r"^\s*[日口囗□]?\s*跳\s*过\s*$")):
                 self.click(skip, after_sleep=2)
             elif no_alert := self.find_boxes(boxes, match="今日不再提示"):
                 self.click(no_alert)
@@ -158,6 +160,7 @@ class BaseGfTask(RuntimeMixin, BaseTask):
     def auto_battle(
         self, end_match=None, end_box=None, has_dialog=False, need_click_auto=False, has_dialog_behind_start=False
     ):
+        """确认战斗界面后执行自动作战；开局无法识别时抛出明确错误。"""
         self.info_set("current_task", "auto battle")
         result = self.skip_dialogs(
             end_match=["作战开始", "行动结束", "继续前进"],
@@ -166,6 +169,8 @@ class BaseGfTask(RuntimeMixin, BaseTask):
             has_dialog=has_dialog,
             raise_if_not_found=False,
         )
+        if not result:
+            raise RuntimeError("等待作战开始超时：未识别到战斗界面，请检查编队或助战选择是否完成")
         if result and result[0].name == "继续前进":
             self.log_info("开局检测到继续前进，点击后开启新一轮自动战斗", notify=True)
             self.click_box(result, after_sleep=2)
@@ -324,16 +329,52 @@ class BaseGfTask(RuntimeMixin, BaseTask):
                 break
         self.sleep(2)
 
+    def _confirm_meal_result(self):
+        """关闭已识别的用餐结果页，验证返回活动层；丢失点击最多重试三次。"""
+        for attempt in range(3):
+            # “前往战役”是用餐结果页标识，不能在未知页面盲点“确认”。
+            if not self.ocr(match="前往战役", box=self.box.bottom):
+                if self.is_free_layer(time_out=0.01):
+                    return True
+                break
+            self.wait_click_ocr(
+                match=re.compile(r"^\s*确\s*认\s*$"),
+                box=self.box.bottom,
+                time_out=3,
+                raise_if_not_found=False,
+                after_sleep=1,
+            )
+            if self.wait_until(
+                lambda: not self.ocr(match="前往战役", box=self.box.bottom),
+                time_out=4,
+                settle_time=0.3,
+            ):
+                # 首次用餐可能还有奖励弹窗；结果页未关闭时不等待奖励。
+                self.wait_pop_up(count=1, time_out=3)
+                if self.is_free_layer(time_out=4):
+                    return True
+                break
+            self.log_warning(f"用餐效果确认后结果页未关闭，重试 {attempt + 1}/3")
+        self.screenshot("meal_result_blocked")
+        return False
+
     def is_main(self, recheck_time=0.0, esc=True):
+        """识别可操作主页并恢复常见弹层，重连失败时中止当前会话。"""
         boxes = self.ocr(match=["整备室", "公共区", "活动层", re.compile("招募")], box="right", log=True)
         feature_boxes = []
         for feature in [fL.dog_icon, fL.message_icon]:
             if result := self.find_one(feature, vertical_variance=0.002, horizontal_variance=0.002):
                 feature_boxes.append(result)
+        # 断线提示可能遮住主页标识，必须先于主页数量判断处理。
+        if self.ocr(match=re.compile(r"将\s*返回\s*登录\s*界面"), box=self.box.center, log=True):
+            raise SessionStopException("游戏重连失败，即将返回登录界面，请重新登录后重试")
         total = len(boxes) + len(feature_boxes)
         self.log_info(f"is main ocr={len(boxes)} features={len(feature_boxes)} total={total}")
         if total >= 2:
             return True
+        if self.ocr(match="前往战役", box=self.box.bottom):
+            self._confirm_meal_result()
+            return False
         # if not self.do_handle_alert()[0]:
         if self.ocr(match=re.compile("^是否离开活动层"), box=self.box.center, log=True):
             self.wait_click_ocr(match="确认", after_sleep=2, box=self.box.bottom_right)

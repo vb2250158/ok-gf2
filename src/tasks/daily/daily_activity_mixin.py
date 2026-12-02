@@ -2,9 +2,6 @@
 
 import re
 
-import win32api
-import win32gui
-
 from src.core.BaseGfTask import map_re, parse_time_option, pop_ups
 from src.tasks.daily.daily_common_mixin import (
     chapter_suffix_re,
@@ -26,7 +23,9 @@ class DailyActivityMixin:
         """逐项领取补给，区分活动缺席与页面未确认并恢复主页。"""
         uncertain = False
         try:
-            self.wait_click_ocr(match=["活动"], box=self.box._activities, after_sleep=1, time_out=3, raise_if_not_found=False)
+            self.wait_click_ocr(
+                match=["活动"], box=self.box._activities, after_sleep=1, time_out=3, raise_if_not_found=False
+            )
             if not self._ensure_supply_menu():
                 self.info_set("情报补给", "待核查：未确认活动列表打开")
                 self.info_set("战前补给", "待核查：未确认活动列表打开")
@@ -64,7 +63,6 @@ class DailyActivityMixin:
         self.screenshot("supply_menu_not_open")
         return False
 
-
     def _open_supply_activity(self, reward_activity):
         menu_box = self.box_of_screen(0.035, 0.10, 0.23, 0.84)
         match = re.compile(r"^\s*" + r"\s*".join(map(re.escape, reward_activity)) + r"\s*$")
@@ -80,47 +78,27 @@ class DailyActivityMixin:
         return False
 
     def _scroll_supply_menu(self, count):
-        """在游戏前台用真实滚轮滚动补给侧栏。"""
+        """ADB 滑动补给侧栏；PC 临时切前台滚动后恢复窗口和鼠标。"""
         self.sleep(0.01)
+        if self.is_adb():
+            # 三格滚轮对应一页；回顶的 30 格需要多次下拖，不能只滑一页。
+            for _ in range((abs(count) + 2) // 3):
+                self.swipe_relative(0.12, 0.40 if count > 0 else 0.72, 0.12, 0.72 if count > 0 else 0.40, duration=0.3)
+                self.sleep(0.6)
+            return
         interaction = getattr(self.executor, "interaction", None)
-        if not callable(getattr(interaction, "do_scroll", None)):
-            raise RuntimeError("当前输入后端不支持补给列表真实滚轮")
-        hwnd = self.hwnd.hwnd
-        if not win32gui.IsWindow(hwnd):
-            raise RuntimeError("补给列表滚动失败：游戏窗口无效")
-        previous_window = win32gui.GetForegroundWindow()
-        previous_cursor = win32api.GetCursorPos()
-        try:
-            if previous_window != hwnd:
-                try:
-                    win32gui.SetForegroundWindow(hwnd)
-                except win32gui.error as error:
-                    raise RuntimeError("补给列表滚动失败：游戏未进入前台") from error
-                self.sleep(0.05)
-            if win32gui.GetForegroundWindow() != hwnd:
-                raise RuntimeError("补给列表滚动失败：游戏未进入前台")
-            x, y = int(self.width * 0.12), int(self.height * 0.60)
-            win32api.SetCursorPos(win32gui.ClientToScreen(hwnd, (x, y)))
-            self.sleep(0.1)
-            if win32gui.GetForegroundWindow() != hwnd:
-                raise RuntimeError("补给列表滚动失败：游戏失去前台焦点")
-            interaction.do_scroll(x, y, count)
-            self.sleep(0.6)
-        finally:
-            try:
-                win32api.SetCursorPos(previous_cursor)
-            except Exception:
-                self.log_warning("补给滚动后恢复鼠标位置失败")
-            if previous_window != hwnd and win32gui.IsWindow(previous_window) and win32gui.GetForegroundWindow() == hwnd:
-                try:
-                    win32gui.SetForegroundWindow(previous_window)
-                except Exception:
-                    self.log_warning("补给滚动后恢复原窗口失败")
-
+        scroll = getattr(interaction, "scroll", None)
+        if not callable(scroll):
+            raise RuntimeError("当前输入后端不支持补给列表滚动")
+        x, y = int(self.width * 0.12), int(self.height * 0.60)
+        scroll(x, y, count)
+        self.sleep(0.6)
 
     def _claim_supply_activity(self, reward_activity):
         """验证补给页与领取结果，无法确认时保留待核查。"""
         page_match = re.compile(r"^\s*" + r"\s*".join(map(re.escape, reward_activity)) + r"\s*$")
+        # 战前补给的正文标题位于画面中下方、左半屏；排除侧栏，不能仅凭入口文字确认页面。
+        page_box = self.box_of_screen(0.24, 0, 1, 1)
         claim_match = re.compile(r"^\s*(?:一\s*键\s*)?领\s*取(?:\s*奖\s*励)?\s*$")
         empty_match = re.compile(
             r"已\s*领\s*取|暂无可领取|未到领取时间|未到开放时间|"
@@ -128,7 +106,7 @@ class DailyActivityMixin:
         )
         claimed = 0
         for _ in range(10):
-            if not self.wait_ocr(match=page_match, box=self.box.right, time_out=3, raise_if_not_found=False):
+            if not self.wait_ocr(match=page_match, box=page_box, time_out=3, raise_if_not_found=False):
                 self.info_set(reward_activity, "待核查：未确认补给页面")
                 return "待核查"
             # 必须完整匹配，不能把「已领取」当成「领取」反复点击。
@@ -307,7 +285,9 @@ class DailyActivityMixin:
 
     def _dismiss_activity_progress_dialog(self):
         """关闭遮住栽培页签的进度窗口，并确认它已消失。"""
-        match = re.compile(r"逸\s*趣\s*导\s*算\s*进\s*度|奖\s*励\s*清\s*单")
+        # 总览本身也显示“逸趣导算进度”；只有弹窗独有的“奖励清单”才能授权返回。
+        # 关闭后仍应按同一标记核验，不能把露出的总览标题当成关闭失败。
+        match = re.compile(r"奖\s*励\s*清\s*单")
         box = self.box_of_screen(0.13, 0.16, 0.87, 0.82)
         if not self.wait_ocr(match=match, box=box, time_out=1, raise_if_not_found=False):
             return True
@@ -404,6 +384,70 @@ class DailyActivityMixin:
         self.back(after_sleep=2)
         return completed
 
+    def _skip_active_food_buff(self, next_match=None):
+        """仅处理已生效饮食的覆盖提示，取消重复制作并验证弹窗关闭。"""
+        duplicate = re.compile(r"同名(?:菜品|饮品)已生效|覆盖已生效(?:菜品|饮品)|当前已有.+?生效中.*确认更换")
+
+        def page_state():
+            """页面状态判定：无重复弹窗且出现预期界面"""
+            if self.ocr(match=duplicate, box=self.box.center):
+                return False
+            if next_match is not None:
+                return bool(self.ocr(match=next_match, box=self.box.center))
+            return (
+                not self.ocr(match="饮品加成")
+                and len(self.ocr(match=["Esc", "P", "M", "F1", "F2", "F3", "F4"], box=self.box.top)) >= 5
+            )
+
+        if not self.wait_until(
+            lambda: self.ocr(match=duplicate, box=self.box.center),
+            time_out=3,
+            raise_if_not_found=False,
+        ):
+            return None
+        if not self.wait_click_ocr(
+            match="取消",
+            box=self.box.center,
+            time_out=2,
+            raise_if_not_found=False,
+            after_sleep=0.5,
+        ):
+            self.screenshot("food_duplicate_cancel_failed")
+            return False
+        if not self.wait_until(page_state, time_out=3, settle_time=0):
+            self.screenshot("food_duplicate_dialog_blocked")
+            return False
+        self.log_info("已确认同名饮食增益生效，取消重复制作，继续日常")
+        return True
+
+    def _confirm_drink_result(self):
+        """确认饮品结果页已关闭并回到活动层，丢失点击最多重试三次。"""
+
+        def returned_to_layer():
+            # time_out=0 在 ok-script 中使用默认超时，不能用于外层轮询。
+            # HUD 同样直接读取当前帧，避免 is_free_layer 内部再次等待。
+            """单帧确认结果页消失且活动层 HUD 出现，避免嵌套默认超时。"""
+            return (
+                not self.ocr(match="饮品加成")
+                and len(self.ocr(match=["Esc", "P", "M", "F1", "F2", "F3", "F4"], box=self.box.top)) >= 5
+            )
+
+        for attempt in range(3):
+            if not self.wait_click_ocr(
+                match=re.compile(r"^\s*确\s*认\s*$"),
+                box=self.box.bottom,
+                time_out=3,
+                raise_if_not_found=False,
+                after_sleep=1,
+            ):
+                if returned_to_layer():
+                    return True
+            elif self.wait_until(returned_to_layer, time_out=4, settle_time=0.3):
+                return True
+            self.log_warning(f"饮品加成确认后未返回活动层，重试 {attempt + 1}/3")
+        self.screenshot("drink_result_blocked")
+        return False
+
     def do_food_flow(
         self,
         *,
@@ -417,27 +461,207 @@ class DailyActivityMixin:
     ):
         """返回 True 表示流程完成；失败时返回 'entry'、'button' 或 'confirm' 表示失败阶段。"""
         enter_func(after_sleep=1)
-        times = 1
-        if need_again_test:
-            times = 2
-        for attempt in range(times):
-            if result := self.wait_ocr(match=entry_match, time_out=3):
+        times = 3 if main_btn == "制作" else 2 if need_again_test else 1
+        entry_attempt = 0
+        cooking_failures = 0
+        retry_cooking = False
+        return_cooking_match = re.compile(r"^\s*返\s*回\s*烹\s*饪\s*$")
+        while entry_attempt < times or retry_cooking:
+            if retry_cooking:
+                # 返回烹饪已到配方页，不重复移动或 Alt 点击活动层入口。
+                retry_cooking = False
+            elif result := self.wait_ocr(match=entry_match, time_out=3):
+                entry_attempt += 1
+                drink_done = False
+                if main_btn == "制作":
+                    for entry in result:
+                        name = getattr(entry, "name", "")
+                        title = re.search(r"茶\s*歇\s*一\s*刻", name)
+                        if not title:
+                            continue
+                        count = re.search(r"(\d+)\s*[/／]\s*(\d+)\s*$", name[title.end() :])
+                        if count:
+                            drink_done = count.groups() == ("1", "1")
+                        else:
+                            # 计数可能被 OCR 分成独立框，只读取入口旁及下方的局部区域。
+                            h = entry.height
+                            count_box = self.box_of_screen(
+                                max(0, (entry.x - h) / self.width),
+                                max(0, (entry.y - h / 2) / self.height),
+                                min(1, (entry.x + entry.width + 4 * h) / self.width),
+                                min(1, (entry.y + 3 * h) / self.height),
+                            )
+                            drink_done = bool(
+                                self.ocr(
+                                    match=re.compile(r"^\s*1\s*[/／]\s*1\s*$"),
+                                    box=count_box,
+                                    log=True,
+                                )
+                            )
+                        if drink_done:
+                            break
+                if drink_done:
+                    self.log_info("茶歇一刻 1/1：今日喝水已完成，跳过重复制作")
+                    return True
                 self.click_with_key("alt", result)
             else:
                 return "entry"
             if self.wait_click_ocr(match=main_btn, box=self.box.bottom_right, time_out=10):
+                if need_extra_confirm:
+                    # 同名菜品已生效时，“下一步”先弹出覆盖确认，尚未进入邀请页。
+                    # 只处理带菜品覆盖文案的中央弹窗，避免误点其他“确认”。
+                    overwrite_match = re.compile(
+                        r"同名菜品已生效|覆\s*盖\s*已\s*生\s*效\s*菜\s*品|"
+                        r"当前已有.+?生效中.*确认更换"
+                    )
+                    dialog_box = self.box_of_screen(0.25, 0.25, 0.75, 0.75)
+                    if self.wait_ocr(match=overwrite_match, box=dialog_box, time_out=3, raise_if_not_found=False):
+                        if not self.wait_click_ocr(
+                            match=re.compile(r"^\s*确\s*认\s*$"),
+                            box=dialog_box,
+                            time_out=3,
+                            raise_if_not_found=False,
+                            after_sleep=0.5,
+                        ):
+                            return "confirm"
+                        if not self.wait_until(
+                            lambda: not self.ocr(match=overwrite_match, box=dialog_box),
+                            time_out=3,
+                            settle_time=0,
+                            raise_if_not_found=False,
+                        ):
+                            return "confirm"
+                else:
+                    duplicate_result = self._skip_active_food_buff(
+                        next_match=second_btn if main_btn == "下一步" else None
+                    )
+                    if duplicate_result is True:
+                        return True
+                    if duplicate_result is False:
+                        return "confirm"
+                    if main_btn == "制作":
+                        confirm_match = re.compile(r"^\s*确\s*认\s*$")
+                        if not self.wait_until(lambda: bool(self.ocr(match=confirm_match)), time_out=3, settle_time=0):
+                            if not self.ocr(match="制作", box=self.box.bottom_right):
+                                self.screenshot("food_make_unknown_page")
+                                return "confirm"
+                            if not self.wait_click_ocr(match="制作", box=self.box.bottom_right, time_out=2):
+                                # 页面可能在重试前后推进；点击未命中时再确认一次结果页。
+                                if not self.wait_until(
+                                    lambda: bool(self.ocr(match=confirm_match)), time_out=3, settle_time=0
+                                ):
+                                    self.screenshot("food_make_retry_failed")
+                                    return "confirm"
+                            duplicate_result = self._skip_active_food_buff()
+                            if duplicate_result is True:
+                                return True
+                            if duplicate_result is False:
+                                return "confirm"
+                            if not self.wait_until(
+                                lambda: bool(self.ocr(match=confirm_match)), time_out=3, settle_time=0
+                            ):
+                                self.screenshot("food_make_not_advanced")
+                                return "confirm"
                 if not self.wait_click_ocr(match=second_btn, time_out=3, after_sleep=2):
+                    self.screenshot("food_second_button_missing")
                     return "confirm"
                 if need_extra_confirm:
                     self.wait_click_ocr(match="确认", time_out=3, after_sleep=1)
-                self.skip_dialogs(end_match=skip_end_match, time_out=60)
-                self.wait_click_ocr(match="确认", time_out=3, box=self.box.bottom, after_sleep=1)
-                self.wait_pop_up(count=1)
+                food_result = self.skip_dialogs(
+                    end_match=[*skip_end_match, return_cooking_match] if need_extra_confirm else skip_end_match,
+                    time_out=60,
+                    has_dialog=not need_extra_confirm,
+                    raise_if_not_found=not need_extra_confirm,
+                )
+                if need_extra_confirm and not food_result:
+                    self.screenshot("cooking_result_unknown")
+                    return "confirm"
+                if need_extra_confirm and (
+                    any(return_cooking_match.search(getattr(box, "name", "")) for box in food_result or [])
+                    or self.ocr(match=return_cooking_match, box=self.box.bottom)
+                ):
+                    cooking_failures += 1
+                    self.log_warning(f"烹饪失败，第 {cooking_failures}/3 次")
+                    if cooking_failures < 3:
+                        for _ in range(3):
+                            self.wait_click_ocr(
+                                match=return_cooking_match,
+                                box=self.box.bottom,
+                                time_out=3,
+                                raise_if_not_found=False,
+                                after_sleep=1,
+                            )
+                            if self.wait_until(
+                                lambda: not self.ocr(match=return_cooking_match, box=self.box.bottom),
+                                time_out=3,
+                                settle_time=0.3,
+                            ):
+                                if not self.wait_ocr(
+                                    match=main_btn, box=self.box.bottom_right, time_out=5, raise_if_not_found=False
+                                ):
+                                    # 返回文字的短暂漏读不代表切页成功；仍在失败页时继续有限重试。
+                                    retry_page = (
+                                        self.wait_ocr(
+                                            match=[return_cooking_match, re.compile(rf"^\s*{re.escape(main_btn)}\s*$")],
+                                            box=self.box.bottom,
+                                            time_out=2,
+                                            raise_if_not_found=False,
+                                        )
+                                        or []
+                                    )
+                                    if any(return_cooking_match.search(getattr(box, "name", "")) for box in retry_page):
+                                        continue
+                                    if any(getattr(box, "name", "").strip() == main_btn for box in retry_page):
+                                        retry_cooking = True
+                                        break
+                                    self.screenshot("cooking_retry_menu_missing")
+                                    return "confirm"
+                                retry_cooking = True
+                                break
+                        if retry_cooking:
+                            continue
+                        self.screenshot("cooking_return_blocked")
+                    else:
+                        self.screenshot("cooking_retry_exhausted")
+                    # 连续失败或无法返回配方时退出结果页，避免阻塞后续日常。
+                    for _ in range(3):
+                        if self.is_free_layer(time_out=1):
+                            break
+                        if not self.wait_ocr(
+                            match=return_cooking_match,
+                            box=self.box.bottom,
+                            time_out=3,
+                            raise_if_not_found=False,
+                        ):
+                            continue
+                        self.wait_click_ocr(
+                            match=re.compile(r"^\s*确\s*认\s*$"),
+                            box=self.box.bottom,
+                            time_out=3,
+                            raise_if_not_found=False,
+                            after_sleep=1,
+                        )
+                        if self.is_free_layer(time_out=3):
+                            break
+                    if not self.is_free_layer(time_out=4):
+                        self.screenshot("cooking_failed_result_blocked")
+                    return "confirm"
+                if skip_end_match == ["饮品加成"]:
+                    if self._confirm_drink_result() is False:
+                        self.log_error("饮品加成确认失败：结果页未关闭")
+                        return "confirm"
+                    return True
+                if not self._confirm_meal_result():
+                    self.log_error("用餐效果确认失败：未返回活动层")
+                    return "confirm"
                 return True
             else:
-                if need_again_test and attempt == 0:
+                # 限时等原入口重新可识别后才重试 Alt 点击；未知页不盲点。
+                if entry_attempt < times and self.wait_ocr(match=entry_match, time_out=3):
                     continue
                 else:
+                    self.ocr(log=True, screenshot=True)
+                    self.screenshot("food_main_button_missing")
                     self.back(after_sleep=2)
                     return "button"
         return "button"
